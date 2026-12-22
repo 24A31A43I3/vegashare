@@ -132,16 +132,8 @@ app.post("/api/share", shareLimiter, upload.array("files"), async (req, res) => 
       limitDownloads = 5;
     }
 
-    // Code assignment & uniqueness validation
-    let finalCode = code;
-    if (!finalCode || finalCode.length !== 4 || !/^\d{4}$/.test(finalCode)) {
-      finalCode = await generateUniqueCode();
-    } else {
-      const existing = await Share.findOne({ code: finalCode });
-      if (existing) {
-        finalCode = await generateUniqueCode();
-      }
-    }
+    // Code assignment: skip pre-query round-trip; rely on MongoDB unique index & retry on collision
+    let finalCode = code && /^\d{4}$/.test(code) ? code : Math.floor(1000 + Math.random() * 9000).toString();
 
     const shareData = {
       code: finalCode,
@@ -171,8 +163,21 @@ app.post("/api/share", shareLimiter, upload.array("files"), async (req, res) => 
       }));
     }
 
-    const newShare = new Share(shareData);
-    await newShare.save();
+    let newShare;
+    let saved = false;
+    for (let attempt = 0; attempt < 10 && !saved; attempt++) {
+      try {
+        newShare = new Share(shareData);
+        await newShare.save();
+        saved = true;
+      } catch (saveErr) {
+        if (saveErr && saveErr.code === 11000 && attempt < 9) {
+          shareData.code = Math.floor(1000 + Math.random() * 9000).toString();
+        } else {
+          throw saveErr;
+        }
+      }
+    }
 
     res.status(201).json({
       success: true,
@@ -201,25 +206,28 @@ app.post("/api/retrieve", retrieveLimiter, async (req, res) => {
       return res.status(400).json({ error: "Enter a valid 4-digit numeric PIN." });
     }
 
-    const share = await Share.findOne({ code });
+    // Single atomic DB round-trip: find & increment downloadsCount together
+    const share = await Share.findOneAndUpdate(
+      { code },
+      { $inc: { downloadsCount: 1 } },
+      { new: true }
+    );
 
     if (!share) {
       return res.status(404).json({ error: "Payload expired or PIN code invalid." });
     }
 
-    // Check if download limit reached
-    if (share.downloadsCount >= share.maxDownloads) {
-      await Share.deleteOne({ _id: share._id });
+    // Check if download limit was already reached before this request
+    if (share.downloadsCount > share.maxDownloads) {
+      Share.deleteOne({ _id: share._id }).catch(() => {});
       return res.status(410).json({ error: "Download limit reached. Content permanently erased." });
     }
-
-    share.downloadsCount += 1;
-    await share.save();
 
     const shouldPurgeNow = share.oneTimeAccess || share.downloadsCount >= share.maxDownloads;
 
     res.json({
       success: true,
+      encoding: "base64",
       type: share.type,
       cryptoSalt: share.cryptoSalt,
       cryptoIv: share.cryptoIv,
@@ -230,7 +238,7 @@ app.post("/api/retrieve", retrieveLimiter, async (req, res) => {
               originalName: f.originalName,
               size: f.size,
               mimetype: f.mimetype,
-              data: f.data.toString("hex"),
+              data: f.data.toString("base64"),
             }))
           : null,
       downloadsRemaining: share.maxDownloads - share.downloadsCount,
@@ -239,7 +247,7 @@ app.post("/api/retrieve", retrieveLimiter, async (req, res) => {
     });
 
     if (shouldPurgeNow) {
-      await Share.deleteOne({ _id: share._id });
+      Share.deleteOne({ _id: share._id }).catch(() => {});
     }
   } catch (err) {
     // SECURITY: Log real error, return safe message

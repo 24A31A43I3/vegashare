@@ -6,7 +6,7 @@
    ============================================================ */
 "use strict";
 
-const CACHE_NAME = "vegashare-shell-v2";
+const CACHE_NAME = "vegashare-shell-v3";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
