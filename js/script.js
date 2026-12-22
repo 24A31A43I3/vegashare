@@ -9,6 +9,15 @@
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
   const MAX_SIZE = 15 * 1024 * 1024; // 15MB limit matching backend configuration
 
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
   function formatBytes(bytes) {
     if (!bytes || bytes <= 0) return "0 B";
     const units = ["B", "KB", "MB", "GB"];
@@ -125,7 +134,7 @@
     }
   }
 
-  applyTheme(storedTheme || "light");
+  applyTheme(storedTheme || "dark");
 
   if (themeBtn) {
     themeBtn.addEventListener("click", () => {
@@ -162,7 +171,7 @@
 
   /* Bottom nav tracking */
   const bottomLinks = $$(".bottom-nav a[href^='#']");
-  const sections = ["home", "download", "upload", "compressor", "faq", "about"].map((id) => document.getElementById(id));
+  const sections = ["upload", "download", "how-it-works", "about"].map((id) => document.getElementById(id));
   
   window.addEventListener("scroll", () => {
     const y = window.scrollY + window.innerHeight / 3;
@@ -342,7 +351,7 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
         </span>
         <div class="file-info">
-          <strong>${f.name}</strong>
+          <strong>${escapeHtml(f.name)}</strong>
           <small>${formatBytes(f.size)}</small>
         </div>
         <button class="remove-file-btn" type="button" data-index="${i}" aria-label="Remove file">&times;</button>
@@ -375,6 +384,16 @@
     }
 
     renderFileList();
+  }
+
+  const clearFilesBtn = $("#clearFiles");
+  if (clearFilesBtn) {
+    clearFilesBtn.addEventListener("click", () => {
+      currentFiles = [];
+      if (fileInput) fileInput.value = "";
+      renderFileList();
+      setHint("");
+    });
   }
 
   if (dropzone && fileInput) {
@@ -466,16 +485,12 @@
         }
 
         const codeDigits = $("#codeDigits");
-        const expiresIn = $("#expiresIn");
-        const remDl = $("#remDl");
+        const retrievedMembersEl = $("#retrievedMembersCount");
 
         if (codeDigits) codeDigits.innerHTML = data.code.split("").map((d) => `<b>${d}</b>`).join("");
-        if (expiresIn) expiresIn.textContent = EXPIRY_LABEL[$("#expiry")?.value] || "15 Minutes";
+        if (retrievedMembersEl) retrievedMembersEl.textContent = "0";
 
-        const isOnce = $("#onceToggle")?.classList.contains("is-on");
-        const maxVal = $("#maxDownloads")?.value || "5";
-        if (remDl) remDl.textContent = isOnce ? "1 / 1" : `${maxVal} / ${maxVal}`;
-
+        startStatusPolling(data.code);
         showPane("success");
       } catch (err) {
         showPane("drop");
@@ -484,7 +499,46 @@
     });
   }
 
+  let statusPollTimer = null;
+
+  function stopStatusPolling() {
+    if (statusPollTimer) {
+      clearInterval(statusPollTimer);
+      statusPollTimer = null;
+    }
+  }
+
+  function startStatusPolling(code) {
+    stopStatusPolling();
+    const countEl = $("#retrievedMembersCount");
+    if (!code || !countEl) return;
+
+    let lastCount = 0;
+
+    async function poll() {
+      try {
+        const res = await fetch(`/api/status/${encodeURIComponent(code)}`);
+        if (res.status === 404) {
+          stopStatusPolling();
+          countEl.textContent = lastCount > 0 ? `${lastCount} (Ended)` : "Ended";
+          return;
+        }
+        if (!res.ok) return;
+        const data = await parseApiResponse(res);
+        if (typeof data.retrievedCount === "number") {
+          lastCount = data.retrievedCount;
+          countEl.textContent = String(data.retrievedCount);
+        }
+      } catch (err) {
+        // Ignore transient network blips during polling
+      }
+    }
+
+    statusPollTimer = setInterval(poll, 4000);
+  }
+
   $("#newUpload")?.addEventListener("click", () => {
+    stopStatusPolling();
     currentFiles = [];
     if (fileInput) fileInput.value = "";
     if ($("#textInput")) $("#textInput").value = "";
@@ -580,8 +634,10 @@
           const firstFile = data.files[0];
           $("#retrievedFileName").textContent = firstFile.originalName;
           $("#retrievedFileSize").textContent = `${formatBytes(firstFile.size)} · Encrypted File`;
-          $("#retrievedExpiry").textContent = new Date(data.expireAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-          $("#retrievedRemDl").textContent = `${data.downloadsRemaining} left`;
+          const countDlEl = $("#retrievedCountDl");
+          if (countDlEl) {
+            countDlEl.textContent = String(typeof data.retrievedCount === "number" ? data.retrievedCount : "—");
+          }
 
           $("#downloadFileBtn").onclick = async () => {
             try {
@@ -827,7 +883,7 @@
       return `
         <div class="file-item" style="display: flex; justify-content: space-between; align-items: center; padding: 12px; background: var(--bg-surface); border-radius: 8px; margin-bottom: 8px; border: 1px solid var(--border-color);">
           <div class="file-info">
-            <strong>${item.newName}</strong>
+            <strong>${escapeHtml(item.newName)}</strong>
             <small style="display: block; color: var(--text-muted); margin-top: 2px;">
               Original: ${formatBytes(item.originalSize)} ➔ Compressed: <strong>${formatBytes(item.compressedSize)}</strong> 
               <span style="color: #10B981; font-weight: 600; margin-left: 6px;">(${savings}% smaller)</span>
@@ -865,6 +921,132 @@
       });
     });
   }
+
+  /* ---------- PWA Service Worker & Web Share Target Consumer ---------- */
+  const SHARE_DB_NAME = "vegashare-share-db";
+  const SHARE_DB_VERSION = 1;
+  const SHARE_STORE_NAME = "shared";
+  const SHARE_KEY = "latest";
+
+  function openShareDb() {
+    return new Promise((resolve, reject) => {
+      if (!("indexedDB" in window)) {
+        reject(new Error("IndexedDB unavailable"));
+        return;
+      }
+      const req = indexedDB.open(SHARE_DB_NAME, SHARE_DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(SHARE_STORE_NAME)) {
+          db.createObjectStore(SHARE_STORE_NAME);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function takeSharedPayload() {
+    const db = await openShareDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(SHARE_STORE_NAME, "readwrite");
+      const store = tx.objectStore(SHARE_STORE_NAME);
+      const getReq = store.get(SHARE_KEY);
+      let result = null;
+      getReq.onsuccess = () => {
+        result = getReq.result || null;
+        if (result) store.delete(SHARE_KEY);
+      };
+      tx.oncomplete = () => {
+        db.close();
+        resolve(result);
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error);
+      };
+    });
+  }
+
+  async function consumeSharedDataIfPresent() {
+    const params = new URLSearchParams(window.location.search);
+    const hasSharedFlag = params.get("shared") === "1";
+    const hasShareError = params.get("share_error") === "1";
+
+    if (hasShareError) {
+      toast("Could not load shared file. Please try again or pick it manually.");
+      window.history.replaceState({}, "", "/#upload");
+      return;
+    }
+
+    let payload = null;
+    try {
+      payload = await takeSharedPayload();
+    } catch (err) {
+      if (hasSharedFlag) {
+        toast("Unable to read shared content.");
+        window.history.replaceState({}, "", "/#upload");
+      }
+      return;
+    }
+
+    if (hasSharedFlag) {
+      window.history.replaceState({}, "", "/#upload");
+    }
+
+    if (!payload) return;
+
+    const uploadSection = document.getElementById("upload");
+
+    if (Array.isArray(payload.files) && payload.files.length > 0) {
+      const restoredFiles = payload.files.map((item) => {
+        const type = item.type || "application/octet-stream";
+        return new File([item.buffer], item.name || "shared-file", {
+          type,
+          lastModified: item.lastModified || Date.now()
+        });
+      });
+
+      if (tabFiles) tabFiles.click();
+      showPane("drop");
+      addFiles(restoredFiles);
+
+      if (uploadSection) {
+        uploadSection.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      const count = restoredFiles.length;
+      toast(`${count} shared ${count === 1 ? "file" : "files"} ready — tap Start Sharing!`);
+      return;
+    }
+
+    const parts = [payload.title, payload.text, payload.url]
+      .map((s) => (s || "").trim())
+      .filter(Boolean);
+    const combinedText = Array.from(new Set(parts)).join("\n");
+
+    if (combinedText && textInput) {
+      if (tabText) tabText.click();
+      showPane("drop");
+      textInput.value = combinedText;
+      if (textCharCount) {
+        textCharCount.textContent = `${combinedText.length} characters`;
+      }
+      if (uploadSection) {
+        uploadSection.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      toast("Shared text loaded — tap Start Sharing!");
+    }
+  }
+
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/sw.js").catch((err) => {
+        console.warn("Service Worker registration failed:", err);
+      });
+    });
+  }
+
+  consumeSharedDataIfPresent();
 
   /* ---------- Dynamic Footer Year ---------- */
   const yearEl = $("#year");

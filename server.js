@@ -17,6 +17,23 @@ app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+// Serve PWA service worker & manifest with no-cache so share-target updates apply immediately
+app.get("/sw.js", (req, res) => {
+  res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  res.setHeader("Service-Worker-Allowed", "/");
+  res.sendFile(path.join(__dirname, "sw.js"));
+});
+
+app.get("/manifest.json", (req, res) => {
+  res.setHeader("Cache-Control", "no-cache");
+  res.sendFile(path.join(__dirname, "manifest.json"));
+});
+
+// Fallback handler if OS share sheet POST reaches server before Service Worker activates
+app.post("/share-target", (req, res) => {
+  res.redirect(303, "/?shared=1#upload");
+});
+
 // Serve static frontend assets (HTML, CSS, JS)
 app.use(express.static(path.join(__dirname)));
 
@@ -39,6 +56,15 @@ const shareLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: "Upload limit reached. Please try again later." },
+});
+
+// Limiter for sender status polling (live retrieved-members count)
+const statusLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 350, // Allows polling every ~4s over a full 15-minute window
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many status requests. Please try again later." },
 });
 
 // 100% In-Memory Upload Config (Zero local disk usage)
@@ -208,6 +234,7 @@ app.post("/api/retrieve", retrieveLimiter, async (req, res) => {
             }))
           : null,
       downloadsRemaining: share.maxDownloads - share.downloadsCount,
+      retrievedCount: share.downloadsCount,
       expireAt: share.expireAt,
     });
 
@@ -218,6 +245,32 @@ app.post("/api/retrieve", retrieveLimiter, async (req, res) => {
     // SECURITY: Log real error, return safe message
     console.error("Error in /api/retrieve:", err);
     res.status(500).json({ error: "An error occurred while retrieving content." });
+  }
+});
+
+// ----------------------------------------------------
+// API 3: SHARE STATUS (Live count of members retrieved)
+// ----------------------------------------------------
+app.get("/api/status/:code", statusLimiter, async (req, res) => {
+  try {
+    const { code } = req.params;
+    if (!code || !/^\d{4}$/.test(code)) {
+      return res.status(400).json({ error: "Invalid 4-digit PIN code." });
+    }
+
+    const share = await Share.findOne({ code }).select("downloadsCount maxDownloads expireAt");
+    if (!share) {
+      return res.status(404).json({ error: "Share expired or removed." });
+    }
+
+    res.json({
+      success: true,
+      retrievedCount: share.downloadsCount,
+      expireAt: share.expireAt,
+    });
+  } catch (err) {
+    console.error("Error in /api/status:", err);
+    res.status(500).json({ error: "Unable to check share status." });
   }
 });
 
