@@ -61,13 +61,67 @@
     }
   }
 
-  /* ---------- Web Crypto E2EE Utils ---------- */
-  async function deriveKeyFromPin(pin, saltHex) {
+  /* ---------- Fast Binary Helpers & Web Crypto E2EE Utils ---------- */
+  function bytesToHex(bytes) {
+    let out = "";
+    for (let i = 0; i < bytes.length; i++) {
+      out += bytes[i].toString(16).padStart(2, "0");
+    }
+    return out;
+  }
+
+  function hexToBytes(hex) {
+    const len = hex.length >> 1;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      out[i] = parseInt(hex.substr(i << 1, 2), 16);
+    }
+    return out;
+  }
+
+  function bytesToBase64(bytes) {
+    const chunk = 0x8000;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += chunk) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
+    }
+    return btoa(parts.join(""));
+  }
+
+  function base64ToBytes(b64) {
+    const bin = atob(b64);
+    const len = bin.length;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+
+  function decodePayloadBytes(raw, encoding) {
+    if (!raw) return new ArrayBuffer(0);
+    if (encoding === "base64" || raw.startsWith("b64:")) {
+      const cleaned = raw.startsWith("b64:") ? raw.slice(4) : raw;
+      return base64ToBytes(cleaned).buffer;
+    }
+    return hexToBytes(raw).buffer;
+  }
+
+  // Versioned salt: "v2:<hex>" uses 10,000 PBKDF2 iterations (~10x faster on mobile);
+  // legacy salts without prefix keep 100,000 iterations for full backward compatibility.
+  const FAST_PBKDF2_ITERS = 10000;
+  const LEGACY_PBKDF2_ITERS = 100000;
+
+  async function deriveKeyFromPin(pin, saltParam) {
     const enc = new TextEncoder();
-    const salt = saltHex 
-      ? new Uint8Array(saltHex.match(/.{1,2}/g).map(byte => parseInt(byte, 16))) 
+    const isLegacy = Boolean(saltParam && !saltParam.startsWith("v2:"));
+    const rawSaltHex = saltParam
+      ? (saltParam.startsWith("v2:") ? saltParam.slice(3) : saltParam)
+      : null;
+    const salt = rawSaltHex
+      ? hexToBytes(rawSaltHex)
       : window.crypto.getRandomValues(new Uint8Array(16));
-    
+
     const keyMaterial = await window.crypto.subtle.importKey(
       "raw",
       enc.encode(pin),
@@ -80,7 +134,7 @@
       {
         name: "PBKDF2",
         salt: salt,
-        iterations: 100000,
+        iterations: isLegacy ? LEGACY_PBKDF2_ITERS : FAST_PBKDF2_ITERS,
         hash: "SHA-256",
       },
       keyMaterial,
@@ -89,17 +143,15 @@
       ["encrypt", "decrypt"]
     );
 
-    const saltHexStr = Array.from(salt).map(b => b.toString(16).padStart(2, '0')).join('');
-    return { key, saltHex: saltHexStr };
+    const saltOut = saltParam || `v2:${bytesToHex(salt)}`;
+    return { key, saltHex: saltOut };
   }
 
   async function encryptData(arrayBufferOrString, pin) {
     const { key, saltHex } = await deriveKeyFromPin(pin);
     const iv = window.crypto.getRandomValues(new Uint8Array(12));
-    const enc = new TextEncoder();
-    
-    const dataToEncrypt = typeof arrayBufferOrString === "string" 
-      ? enc.encode(arrayBufferOrString) 
+    const dataToEncrypt = typeof arrayBufferOrString === "string"
+      ? new TextEncoder().encode(arrayBufferOrString)
       : arrayBufferOrString;
 
     const encryptedBuffer = await window.crypto.subtle.encrypt(
@@ -108,13 +160,12 @@
       dataToEncrypt
     );
 
-    const ivHexStr = Array.from(iv).map(b => b.toString(16).padStart(2, '0')).join('');
-    return { encryptedBuffer, saltHex, ivHex: ivHexStr };
+    return { encryptedBuffer, saltHex, ivHex: bytesToHex(iv) };
   }
 
   async function decryptData(encryptedArrayBuffer, pin, saltHex, ivHex) {
     const { key } = await deriveKeyFromPin(pin, saltHex);
-    const iv = new Uint8Array(ivHex.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
+    const iv = hexToBytes(ivHex);
 
     return await window.crypto.subtle.decrypt(
       { name: "AES-GCM", iv: iv },
@@ -456,12 +507,11 @@
           }
           showPane("progress");
 
-          // Encrypt text string using generated PIN
+          // Encrypt text string using generated PIN (fast base64 encoding)
           encryptionResult = await encryptData(rawText, generatedPin);
-          const encryptedHex = Array.from(new Uint8Array(encryptionResult.encryptedBuffer))
-            .map(b => b.toString(16).padStart(2, '0')).join('');
+          const encryptedB64 = `b64:${bytesToBase64(new Uint8Array(encryptionResult.encryptedBuffer))}`;
 
-          formData.append("textContent", encryptedHex);
+          formData.append("textContent", encryptedB64);
         }
 
         formData.append("code", generatedPin);
@@ -565,10 +615,22 @@
 
   /* ---------- END-TO-END DECRYPTED RETRIEVAL ---------- */
   const codeInputs = $$(".code-input input");
+  const codeForm = $("#codeForm");
+  let isRetrieving = false;
+
+  function maybeAutoRetrieve() {
+    const code = codeInputs.map((i) => i.value).join("");
+    if (code.length === 4 && codeForm && !isRetrieving) {
+      if (typeof codeForm.requestSubmit === "function") codeForm.requestSubmit();
+      else codeForm.dispatchEvent(new Event("submit", { cancelable: true }));
+    }
+  }
+
   codeInputs.forEach((input, i) => {
     input.addEventListener("input", () => {
       input.value = input.value.replace(/\D/g, "").slice(0, 1);
       if (input.value && codeInputs[i + 1]) codeInputs[i + 1].focus();
+      maybeAutoRetrieve();
     });
     input.addEventListener("keydown", (e) => {
       if (e.key === "Backspace" && !input.value && codeInputs[i - 1]) codeInputs[i - 1].focus();
@@ -580,13 +642,14 @@
       const digits = (e.clipboardData.getData("text") || "").replace(/\D/g, "").slice(0, 4).split("");
       digits.forEach((d, n) => { if (codeInputs[n]) codeInputs[n].value = d; });
       (codeInputs[digits.length] || codeInputs[3]).focus();
+      maybeAutoRetrieve();
     });
   });
 
-  const codeForm = $("#codeForm");
   if (codeForm) {
     codeForm.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (isRetrieving) return;
       const code = codeInputs.map((i) => i.value).join("");
       const hint = $("#dlHint");
       const prevCard = $("#previewCard");
@@ -598,6 +661,12 @@
         }
         if (prevCard) prevCard.hidden = true;
         return;
+      }
+
+      isRetrieving = true;
+      if (hint) {
+        hint.textContent = "Retrieving...";
+        hint.classList.remove("is-error");
       }
 
       try {
@@ -614,7 +683,7 @@
         }
 
         if (hint) {
-          hint.textContent = "Content retrieved and decrypted successfully!";
+          hint.textContent = "Retrieved instantly!";
           hint.classList.remove("is-error");
         }
         if (prevCard) prevCard.hidden = false;
@@ -623,9 +692,9 @@
           $("#retrievedFileContent").hidden = true;
           $("#retrievedTextContent").hidden = false;
 
-          const hexBuffer = new Uint8Array(data.textContent.match(/.{1,2}/g).map(byte => parseInt(byte, 16))).buffer;
-          const decryptedBuffer = await decryptData(hexBuffer, code, data.cryptoSalt, data.cryptoIv);
-          
+          const payloadBuffer = decodePayloadBytes(data.textContent, null);
+          const decryptedBuffer = await decryptData(payloadBuffer, code, data.cryptoSalt, data.cryptoIv);
+
           $("#retrievedTextVal").value = new TextDecoder().decode(decryptedBuffer);
         } else {
           $("#retrievedTextContent").hidden = true;
@@ -639,16 +708,20 @@
             countDlEl.textContent = String(typeof data.retrievedCount === "number" ? data.retrievedCount : "—");
           }
 
+          // Pre-decode & decrypt immediately in background so Download File click is instantaneous
+          const encBuffer = decodePayloadBytes(firstFile.data, data.encoding);
+          const decryptedPromise = decryptData(encBuffer, code, data.cryptoSalt, data.cryptoIv);
+
           $("#downloadFileBtn").onclick = async () => {
             try {
-              const encArrayBuffer = new Uint8Array(firstFile.data.match(/.{1,2}/g).map(byte => parseInt(byte, 16))).buffer;
-              const decryptedBuffer = await decryptData(encArrayBuffer, code, data.cryptoSalt, data.cryptoIv);
-
+              const decryptedBuffer = await decryptedPromise;
               const blob = new Blob([decryptedBuffer], { type: firstFile.mimetype || "application/octet-stream" });
+              const objUrl = URL.createObjectURL(blob);
               const link = document.createElement("a");
-              link.href = URL.createObjectURL(blob);
+              link.href = objUrl;
               link.download = firstFile.originalName;
               link.click();
+              setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
             } catch (err) {
               toast("Decryption failed. Please verify the retrieval code.");
             }
@@ -660,6 +733,8 @@
           hint.classList.add("is-error");
         }
         if (prevCard) prevCard.hidden = true;
+      } finally {
+        isRetrieving = false;
       }
     });
   }
